@@ -344,7 +344,7 @@ btn_gen_config.on_click(generate_config_request)
 # --- СБОРКА ИНТЕРФЕЙСА ---
 
 header_widget = widgets.HTML("""
-<div style="background-color: #1e1e2e; padding: 15px; border-radius: 8px; font-family: sans-serif; margin-bottom: 15px;">
+<div style="background-color: #1e1e2e; padding: 15px; border-radius: 8px; font-family: sans-serif; margin-bottom: 10px;">
     <h2 style="color: #cba6f7; margin: 0 0 5px 0;">📨 FREE ACCESS GRABBER (FAG)</h2>
     <p style="color: #a6adc8; margin: 0; font-size: 13px;">А так же: генератор конфигураций AmneziaWG</p>
 </div>
@@ -363,18 +363,19 @@ step2_box = widgets.VBox([
     output_step2
 ], layout=widgets.Layout(padding='10px', border='1px solid #313244', border_radius='6px', margin='0 0 10px 0'))
 
-# Сворачиваемая панель диагностики (по умолчанию свёрнута)
+# Тёмная сворачиваемая панель диагностики (по умолчанию свёрнута)
 escaped_logs = html.escape("\n".join(diag_logs))
-diag_html = widgets.HTML(f"""
-<pre style="background-color: #11111b; color: #cdd6f4; padding: 10px; border-radius: 6px; font-size: 12px; line-height: 1.4; margin: 0; white-space: pre-wrap; max-height: 260px; overflow-y: auto;">{escaped_logs}</pre>
-""")
-diag_accordion = widgets.Accordion(
-    children=[diag_html],
-    layout=widgets.Layout(margin='0 0 10px 0')
-)
+status_color = "#f9e2af" if has_warnings else "#a6e3a1"
 diag_status_label = "⚠️ Есть предупреждения" if has_warnings else "✅ Ошибок не обнаружено"
-diag_accordion.set_title(0, f"🛠️ Автопроверка и диагностика ({diag_status_label})")
-diag_accordion.selected_index = None  # По умолчанию свёрнута
+
+diag_widget = widgets.HTML(f"""
+<details style="background-color: #181825; border: 1px solid #313244; border-radius: 6px; padding: 10px 14px; font-family: sans-serif; margin-bottom: 10px;">
+    <summary style="color: #cdd6f4; font-size: 13px; font-weight: bold; cursor: pointer; outline: none; user-select: none;">
+        🛠️ Автопроверка и диагностика (<span style="color: {status_color};">{diag_status_label}</span>)
+    </summary>
+    <pre style="background-color: #11111b; color: #cdd6f4; padding: 10px; border-radius: 6px; border: 1px solid #313244; font-size: 12px; line-height: 1.45; margin: 10px 0 0 0; white-space: pre-wrap; max-height: 260px; overflow-y: auto; font-family: monospace;">{escaped_logs}</pre>
+</details>
+""")
 
 warning_widget = widgets.HTML("""
 <div style="background-color: #311b1b; border-left: 4px solid #f38ba8; padding: 10px 15px; border-radius: 4px; margin-top: 10px; font-family: sans-serif;">
@@ -386,4 +387,4 @@ warning_widget = widgets.HTML("""
 </div>
 """)
 
-display(header_widget, diag_accordion, step1_box, step2_box, warning_widget)
+display(header_widget, diag_widget, step1_box, step2_box, warning_widget)
