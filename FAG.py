@@ -1,19 +1,77 @@
 import sys
+import os
 import re
-import requests
+import html
+import subprocess
+import asyncio
+
+# Временный буфер логов для панели диагностики
+diag_logs = []
+has_warnings = False
+
+def log_diag(msg, is_warning=False):
+    global has_warnings
+    if is_warning:
+        has_warnings = True
+    print(msg)
+    diag_logs.append(msg)
+
+def run_cmd_with_log(cmd, desc):
+    log_diag(f"⚙️ {desc}...")
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        if "externally-managed-environment" in res.stderr:
+            log_diag("⚠️ Обнаружена защита системного Python (PEP 668). Повтор с --break-system-packages...", is_warning=True)
+            res = subprocess.run(cmd + ["--break-system-packages"], capture_output=True, text=True)
+    return res
+
+def ensure_packages():
+    pkgs = ["ipywidgets", "playwright", "nest_asyncio", "requests"]
+    res = run_cmd_with_log(
+        [sys.executable, "-m", "pip", "install", *pkgs],
+        "Устанавливаем недостающие Python-пакеты"
+    )
+    if res.returncode != 0:
+        log_diag("❌ Ошибка pip install:", is_warning=True)
+        if res.stdout:
+            log_diag(res.stdout.strip(), is_warning=True)
+        if res.stderr:
+            log_diag(res.stderr.strip(), is_warning=True)
+        raise RuntimeError("Не удалось установить Python-зависимости через pip")
+    log_diag("✅ Python-пакеты успешно установлены.")
+
+def ensure_playwright_browser():
+    res = run_cmd_with_log(
+        [sys.executable, "-m", "playwright", "install", "chromium", "--with-deps"],
+        "Устанавливаем Chromium и системные зависимости Playwright"
+    )
+    if res.returncode != 0:
+        log_diag("❌ Ошибка установки Chromium:", is_warning=True)
+        if res.stdout:
+            log_diag(res.stdout.strip(), is_warning=True)
+        if res.stderr:
+            log_diag(res.stderr.strip(), is_warning=True)
+        raise RuntimeError("Не удалось установить Chromium для Playwright")
+    log_diag("✅ Chromium и зависимости установлены.")
+
+# --- 1. ПРОВЕРКА И ИМПОРТ БИБЛИОТЕК ---
+print("🔍 Запуск автопроверки окружения...")
+log_diag(f"🐍 Python: {sys.version.split()[0]} ({sys.executable})")
 
 try:
     import ipywidgets as widgets
-    from IPython.display import display, HTML
+    from IPython.display import display, HTML, clear_output
     import nest_asyncio
+    import requests
     from playwright.async_api import async_playwright
-except ImportError:
-    import subprocess
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "ipywidgets", "playwright", "nest_asyncio"])
-    subprocess.check_call(["playwright", "install", "chromium", "--with-deps"])
+    log_diag("✅ Все Python-библиотеки уже установлены.")
+except ImportError as e:
+    log_diag(f"⚠️ Не найдена библиотека ({e.name}). Запускаем автоустановку...", is_warning=True)
+    ensure_packages()
     import ipywidgets as widgets
-    from IPython.display import display, HTML
+    from IPython.display import display, HTML, clear_output
     import nest_asyncio
+    import requests
     from playwright.async_api import async_playwright
 
 nest_asyncio.apply()
@@ -24,6 +82,63 @@ CONFIG_URL = "https://safeclick.email/faq/vpn/vpn-installation-and-configuration
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
 }
+
+def get_event_loop_safe():
+    try:
+        return asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        return loop
+
+# --- 2. АВТОПРОВЕРКА ОШИБОК ДО ЗАГРУЗКИ ОСНОВНОЙ ЛОГИКИ ---
+async def _test_chromium_launch():
+    async with async_playwright() as p:
+        exe_path = p.chromium.executable_path
+        if not os.path.exists(exe_path):
+            return False, f"Файл браузера не найден: {exe_path}"
+        browser = await p.chromium.launch(headless=True)
+        await browser.close()
+        return True, f"Headless Chromium работает исправно ({exe_path})"
+
+def run_preflight_checks():
+    log_diag("🌐 Проверяем работоспособность Headless Chromium...")
+    loop = get_event_loop_safe()
+    ok = False
+    info = ""
+    try:
+        ok, info = loop.run_until_complete(_test_chromium_launch())
+    except Exception as err:
+        ok, info = False, str(err)
+
+    if not ok:
+        log_diag(f"⚠️ Проблема с Chromium: {info}", is_warning=True)
+        ensure_playwright_browser()
+        try:
+            ok, info = loop.run_until_complete(_test_chromium_launch())
+        except Exception as err:
+            ok, info = False, str(err)
+
+    if ok:
+        log_diag(f"✅ {info}")
+    else:
+        log_diag(f"❌ Chromium не прошёл проверку: {info}", is_warning=True)
+
+    # Проверка доступности сайтов
+    for name, url in [("Шаг 1 (hdmn.cloud)", f"{BASE_URL}/ru/demo/"), ("Шаг 2 (safeclick.email)", CONFIG_URL)]:
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=8)
+            if r.status_code == 200:
+                log_diag(f"✅ {name}: доступен (HTTP 200)")
+            else:
+                log_diag(f"⚠️ {name}: вернул статус HTTP {r.status_code}", is_warning=True)
+        except Exception as net_err:
+            log_diag(f"❌ {name}: ошибка сети ({net_err})", is_warning=True)
+
+run_preflight_checks()
+
+# Скрываем вывод автопроверки и загружаем чистый интерфейс со свёрнутой панелью
+clear_output(wait=True)
 
 # --- ИНТЕРФЕЙС ---
 
@@ -56,7 +171,7 @@ location_select = widgets.Dropdown(
 btn_gen_config = widgets.Button(description="🔏 Создать конфиг", button_style="success", icon="key", layout=widgets.Layout(width='180px'))
 output_step2 = widgets.Output(layout=widgets.Layout(margin='5px 0 0 0'))
 
-# --- ЛОГИКА ---
+# --- ОСНОВНАЯ ЛОГИКА ---
 
 def send_email_request(b):
     with output_step1:
@@ -68,17 +183,13 @@ def send_email_request(b):
         
         print("📨 Отправляем запрос на получение кода...")
         try:
-            # Используем логику из hidecode.py
             session = requests.Session()
             session.headers.update(HEADERS)
             
             url_demo = f"{BASE_URL}/ru/demo/"
-            
-            # 1. Сначала GET запрос
             res_get = session.get(url_demo, timeout=10)
             
             if res_get.status_code == 200:
-                # 2. Затем POST запрос
                 url_success = f"{BASE_URL}/ru/demo/success/"
                 res_post = session.post(
                     url_success, 
@@ -87,14 +198,13 @@ def send_email_request(b):
                     timeout=10
                 )
                 res_post.encoding = 'utf-8'
-                html = res_post.text
+                html_resp = res_post.text
 
-                # 3. Строгая проверка результата как в hidecode.py
-                if res_post.status_code == 200 and 'Ваш код выслан на почту' in html:
+                if res_post.status_code == 200 and 'Ваш код выслан на почту' in html_resp:
                     print("✅ Ваш код уже в пути! Проверьте свой почтовый ящик.")
-                elif res_post.status_code == 200 and ('не подходит' in html or 'одноразовые' in html):
+                elif res_post.status_code == 200 and ('не подходит' in html_resp or 'одноразовые' in html_resp):
                     print("⚠️ Указанная почта не подходит для получения тестового периода.")
-                elif "запрошен ранее" in html or "уже высылали" in html:
+                elif "запрошен ранее" in html_resp or "уже высылали" in html_resp:
                     print("📛 Код на эту почту уже запрашивался ранее!")
                 else:
                     print("⛔ Сервер не подтвердил отправку. Возможно, почта в чёрном списке.")
@@ -115,31 +225,27 @@ async def run_browser_automation(code, version_val, location_val):
             print("⏬ Загружаем страницу...")
             await page.goto(CONFIG_URL, wait_until="networkidle", timeout=30000)
 
-            # --- НАЧАЛО БЛОКА ОБРАБОТКИ COOKIE ---
+            # --- БЛОК ОБРАБОТКИ COOKIE ---
             print("🍪 Проверяем наличие баннера с cookie...")
-            # Ищем кнопку, игнорируя регистр (accept all / ACCEPT ALL)
             accept_btn = page.locator("text=/accept all/i").first
             try:
-                # Ждем появления кнопки максимум 3 секунды
                 await accept_btn.wait_for(state="visible", timeout=3000)
                 print("🔹 Баннер найден! Нажимаем 'Accept All'...")
                 await accept_btn.click()
-                # Ждем секунду, чтобы анимация закрытия баннера успела завершиться
                 await page.wait_for_timeout(1000) 
             except:
                 print("🔍 Баннер не появился, продолжаем работу...")
-            # --- КОНЕЦ БЛОКА ОБРАБОТКИ COOKIE ---
 
             print("🔓 Раскрываем вкладку «Основной этап»...")
             tab_accordion = page.locator("text=/Основной этап/i").first
             if await tab_accordion.count() > 0:
-                await tab_accordion.click() # Теперь клик пройдет без проблем
+                await tab_accordion.click()
                 await page.wait_for_timeout(1000)
 
             print("🪪 Вводим код...")
             input_field = page.locator("input[name='code'], input[placeholder*='Код доступа']").first
             if not await input_field.is_visible():
-                await input_field.evaluate(f"(el) => {{ el.value = '{code}'; el.dispatchEvent(new Event('input')); }}")
+                await input_field.evaluate("(el, val) => { el.value = val; el.dispatchEvent(new Event('input')); }", code)
             else:
                 await input_field.fill(code)
 
@@ -225,8 +331,7 @@ def generate_config_request(b):
             print("❌ Введи код из письма!")
             return
 
-        import asyncio
-        loop = asyncio.get_event_loop()
+        loop = get_event_loop_safe()
         loop.run_until_complete(run_browser_automation(
             code, 
             version_select.value, 
@@ -236,7 +341,7 @@ def generate_config_request(b):
 btn_send_email.on_click(send_email_request)
 btn_gen_config.on_click(generate_config_request)
 
-# --- ИНТЕРФЕЙС ---
+# --- СБОРКА ИНТЕРФЕЙСА ---
 
 header_widget = widgets.HTML("""
 <div style="background-color: #1e1e2e; padding: 15px; border-radius: 8px; font-family: sans-serif; margin-bottom: 15px;">
@@ -256,10 +361,23 @@ step2_box = widgets.VBox([
     widgets.HBox([code_input, version_select]),
     widgets.HBox([location_select, btn_gen_config]),
     output_step2
-], layout=widgets.Layout(padding='10px', border='1px solid #313244', border_radius='6px'))
+], layout=widgets.Layout(padding='10px', border='1px solid #313244', border_radius='6px', margin='0 0 10px 0'))
+
+# Сворачиваемая панель диагностики (по умолчанию свёрнута)
+escaped_logs = html.escape("\n".join(diag_logs))
+diag_html = widgets.HTML(f"""
+<pre style="background-color: #11111b; color: #cdd6f4; padding: 10px; border-radius: 6px; font-size: 12px; line-height: 1.4; margin: 0; white-space: pre-wrap; max-height: 260px; overflow-y: auto;">{escaped_logs}</pre>
+""")
+diag_accordion = widgets.Accordion(
+    children=[diag_html],
+    layout=widgets.Layout(margin='0 0 10px 0')
+)
+diag_status_label = "⚠️ Есть предупреждения" if has_warnings else "✅ Ошибок не обнаружено"
+diag_accordion.set_title(0, f"🛠️ Автопроверка и диагностика ({diag_status_label})")
+diag_accordion.selected_index = None  # По умолчанию свёрнута
 
 warning_widget = widgets.HTML("""
-<div style="background-color: #311b1b; border-left: 4px solid #f38ba8; padding: 10px 15px; border-radius: 4px; margin-top: 15px; font-family: sans-serif;">
+<div style="background-color: #311b1b; border-left: 4px solid #f38ba8; padding: 10px 15px; border-radius: 4px; margin-top: 10px; font-family: sans-serif;">
     <b style="color: #f38ba8;">📌 Важно при завершении:</b>
     <ul style="color: #cdd6f4; margin: 5px 0 0 0; padding-left: 20px; font-size: 12px;">
         <li>Нажмите иконку корзины <b>🗑️</b> у ячейки.</li>
@@ -268,4 +386,4 @@ warning_widget = widgets.HTML("""
 </div>
 """)
 
-display(header_widget, step1_box, step2_box, warning_widget)
+display(header_widget, diag_accordion, step1_box, step2_box, warning_widget)
